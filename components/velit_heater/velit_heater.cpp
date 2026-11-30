@@ -467,10 +467,20 @@ void VelitHeater::parse_sensors_(const uint8_t *data, uint8_t len) {
   if (rpm != SENSOR_UNAVAILABLE)
     this->fan_rpm_ = rpm;
 
-  // Inlet (room) temperature; casing/outlet aren't exposed
+  // Inlet (room) temperature
   uint16_t inlet_raw = (data[5] << 8) | data[6];
   if (inlet_raw != SENSOR_UNAVAILABLE)
     this->inlet_temp_c_ = this->raw_temp_to_c_(inlet_raw);
+
+  // Casing (heat exchanger) and outlet air temperature: the only remote view
+  // of combustion. Same encoding as the inlet. Before the ECU's first run after
+  // a power cycle they read a low placeholder (about -12 °C / 10 °F).
+  uint16_t casing_raw = (data[7] << 8) | data[8];
+  if (casing_raw != SENSOR_UNAVAILABLE)
+    this->casing_temp_c_ = this->raw_temp_to_c_(casing_raw);
+  uint16_t outlet_raw = (data[9] << 8) | data[10];
+  if (outlet_raw != SENSOR_UNAVAILABLE)
+    this->outlet_temp_c_ = this->raw_temp_to_c_(outlet_raw);
 
   // Altitude in the heater's unit (ft in °F mode, m in °C mode)
   uint16_t alt = (data[11] << 8) | data[12];
@@ -497,6 +507,14 @@ float VelitHeater::raw_temp_to_c_(uint16_t raw) const {
 
 float VelitHeater::get_inlet_temp_c() const {
   return this->has_fresh_data() ? this->inlet_temp_c_ : NAN;
+}
+
+float VelitHeater::get_casing_temp_c() const {
+  return this->has_fresh_data() ? this->casing_temp_c_ : NAN;
+}
+
+float VelitHeater::get_outlet_temp_c() const {
+  return this->has_fresh_data() ? this->outlet_temp_c_ : NAN;
 }
 
 void VelitHeater::publish_state_() {

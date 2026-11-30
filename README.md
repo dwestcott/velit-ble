@@ -80,6 +80,8 @@ Use nRF Connect or check ESPHome BLE tracker logs. Velit devices advertise as `V
 | `Velit Heater Voltage` | Sensor | Supply voltage (V) |
 | `Velit Heater Fan RPM` | Sensor | Fan speed (RPM) |
 | `Velit Heater Inlet Temperature` | Sensor | Inlet air temp (°C) |
+| `Velit Heater Casing Temperature` | Sensor | Heat-exchanger casing temp (°C); the combustion indicator (v0.5.7) |
+| `Velit Heater Outlet Temperature` | Sensor | Outlet air temp at the heater (°C) (v0.5.7) |
 | `Velit Heater Altitude` | Sensor | Barometric altitude (ft) |
 | `Velit Heater Fault` | Text Sensor | Active fault name |
 | `Velit Heater State` | Text Sensor | Machine state (Standby/Normal/Cooling Down/etc.) |
@@ -87,7 +89,7 @@ Use nRF Connect or check ESPHome BLE tracker logs. Velit devices advertise as `V
 | `Velit Heater BLE Connected` | Binary Sensor | GATT connection status |
 | `Velit Heater Firmware` | Text Sensor | Heater controller firmware (func `0x6A`), e.g. `3.80`. Retried every 30 s while the heater answers `FFFF`; raw reply via `get_firmware_reply()` |
 
-Numeric getters (`get_voltage()`, `get_fan_rpm()`, `get_inlet_temp_c()`, `get_altitude()`)
+Numeric getters (`get_voltage()`, `get_fan_rpm()`, `get_inlet_temp_c()`, `get_casing_temp_c()`, `get_outlet_temp_c()`, `get_altitude()`)
 return `NAN` (HA: unknown) after 60 s without a valid reply, instead of the last value forever.
 `0xFFFF` "sensor unavailable" readings are skipped.
 

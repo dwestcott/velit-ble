@@ -155,6 +155,8 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   uint8_t get_machine_state() const { return machine_state_; }
   // Numeric getters return NAN when the data is stale (see STALE_TIMEOUT_MS)
   float get_inlet_temp_c() const;
+  float get_casing_temp_c() const;
+  float get_outlet_temp_c() const;
   float get_voltage() const;
   float get_fan_rpm() const;
   float get_altitude() const;
@@ -227,6 +229,8 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   float voltage_{NAN};
   float fan_rpm_{NAN};
   float inlet_temp_c_{NAN};
+  float casing_temp_c_{NAN};
+  float outlet_temp_c_{NAN};
   float altitude_{NAN};
   bool sensors_valid_{false};
 

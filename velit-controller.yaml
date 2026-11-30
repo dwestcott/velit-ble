@@ -232,6 +232,29 @@ sensor:
       return id(velit_heater_controller).get_inlet_temp_c();
 
   - platform: template
+    name: "Velit Heater Casing Temperature"
+    id: velit_heater_casing_temp
+    icon: "mdi:fire"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      return id(velit_heater_controller).get_casing_temp_c();
+
+  - platform: template
+    name: "Velit Heater Outlet Temperature"
+    id: velit_heater_outlet_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      return id(velit_heater_controller).get_outlet_temp_c();
+
+  - platform: template
     name: "Velit Heater Altitude"
     id: velit_heater_altitude
     unit_of_measurement: "ft"
