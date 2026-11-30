@@ -146,7 +146,7 @@ class VelitAC : public PollingComponent, public ble_client::BLEClientNode {
   uint8_t mode_state_{MODE_COOL};
   uint8_t setpoint_f_{68};
   uint8_t fan_speed_{2};
-  float ambient_c_{0.0f};
+  float ambient_c_{NAN};  // unknown until the first reply (was 0 °C at every boot)
   uint8_t status_{0};
   uint8_t swing_state_{SWING_OFF};
   bool state_received_{false};
@@ -162,6 +162,7 @@ class VelitAC : public PollingComponent, public ble_client::BLEClientNode {
   };
   std::vector<PendingCommand> command_queue_;
   uint32_t last_command_ms_{0};
+  uint32_t last_tx_ms_{0};  // every write (query or set) is spaced from this
   static const uint32_t COMMAND_THROTTLE_MS = 400;  // AC requires 400ms min between commands
 };
 

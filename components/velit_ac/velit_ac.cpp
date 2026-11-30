@@ -42,6 +42,11 @@ void VelitAC::update() {
 void VelitAC::loop() {
   uint32_t now = millis();
 
+  // One clock for every write: the AC rejects a frame sent within 400 ms of
+  // the previous one, and a set could follow a poll query by a single loop.
+  if ((now - this->last_tx_ms_) < COMMAND_THROTTLE_MS)
+    return;
+
   // Process command queue (prioritize user commands over polling)
   if (!this->command_queue_.empty() &&
       (now - this->last_command_ms_) >= COMMAND_THROTTLE_MS) {
@@ -159,6 +164,7 @@ void VelitAC::send_command_(uint8_t reg, uint8_t value) {
   frame[7] = FRAME_TERM_CR;    // 0x0D
   frame[8] = FRAME_TERM_LF;    // 0x0A
 
+  this->last_tx_ms_ = millis();
   ESP_LOGD(TAG, "TX: reg=0x%02X val=0x%02X chk=0x%02X %s",
            reg, value, checksum, value == 0 ? "(query)" : "(SET)");
 
@@ -480,13 +486,17 @@ void VelitACClimate::control(const climate::ClimateCall &call) {
   // Handle preset changes
   if (call.get_preset().has_value()) {
     auto preset = *call.get_preset();
-    // Ensure powered on for presets
-    if (!this->parent_->is_powered_on()) {
+    // Clearing a preset only means "leave Eco/Sleep/Turbo": it must not power
+    // the unit on, and must not pull Fan/Heat/Dry over to Cool.
+    uint8_t cur = this->parent_->get_mode();
+    bool in_preset_mode = cur == MODE_ECO || cur == MODE_SLEEP || cur == MODE_TURBO;
+    if (preset != climate::CLIMATE_PRESET_NONE && !this->parent_->is_powered_on()) {
       this->parent_->set_power(true);
     }
     switch (preset) {
       case climate::CLIMATE_PRESET_NONE:
-        this->parent_->set_mode(MODE_COOL);
+        if (this->parent_->is_powered_on() && in_preset_mode && !call.get_mode().has_value())
+          this->parent_->set_mode(MODE_COOL);
         break;
       case climate::CLIMATE_PRESET_ECO:
         this->parent_->set_mode(MODE_ECO);
@@ -506,8 +516,11 @@ void VelitACClimate::control(const climate::ClimateCall &call) {
   if (call.get_target_temperature().has_value()) {
     float temp_c = *call.get_target_temperature();
     // Convert °C back to °F for the device
-    uint8_t temp_f = static_cast<uint8_t>(roundf((temp_c * 9.0f / 5.0f) + 32.0f));
-    this->parent_->set_target_temp_f(temp_f);
+    // Clamp before the cast: an out-of-range float wrapped in uint8_t
+    float f = roundf((temp_c * 9.0f / 5.0f) + 32.0f);
+    if (f < TEMP_MIN_F) f = TEMP_MIN_F;
+    if (f > TEMP_MAX_F) f = TEMP_MAX_F;
+    this->parent_->set_target_temp_f(static_cast<uint8_t>(f));
   }
 
   // Handle custom fan mode

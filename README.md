@@ -93,6 +93,29 @@ Numeric getters (`get_voltage()`, `get_fan_rpm()`, `get_inlet_temp_c()`, `get_ca
 return `NAN` (HA: unknown) after 60 s without a valid reply, instead of the last value forever.
 `0xFFFF` "sensor unavailable" readings are skipped.
 
+### Heater safety behavior (v0.5.8)
+
+- **Off is resent until confirmed.** `shutdown()` is sent ahead of everything else and repeated
+  every 8 s (5 tries) until a status reply shows the heater has left Normal / Overtemp Standby,
+  including after a BLE reconnect. An Off that cannot be delivered for 5 min is dropped.
+  `is_shutdown_failed()` reports a heater that kept running.
+- **Commands while disconnected are rejected**, not queued and silently dropped.
+- **Start guard.** `startup()` is refused when disconnected, before the first status, and in
+  Normal / Cooling Down / Cleaning. Each start is tracked: *lit* = casing ≥ 65 °C and ≥ 30 °C
+  above its low point (or 20 min in Normal with no fault). A start that ends in a new fault, or
+  stops after more than 3 min in Normal without lighting, counts as failed
+  (`get_failed_starts()`). With `max_failed_starts` > 0, that many in a row refuse further starts
+  for `start_lockout` (`is_start_locked_out()`, `reset_start_lockout()`). Why: the ECU pumps fuel
+  through the glow phase before flame is confirmed and has no retry cap, so repeated unlit starts
+  flood the burner. The guard only sees starts made through this component, and its counters are
+  RAM-only (an ESP reboot clears them).
+- **Fuel prime** sends an explicit stop 30 s after start, resent until acknowledged.
+- **Placeholder telemetry.** Before its first run after a power cycle the heater reports a supply
+  voltage under 9 V with dummy casing/outlet values; these read as unknown and
+  `is_ecu_placeholder()` is true.
+- `resend_setpoint()` re-sends the setpoint unchanged (velit-hass reports this clears a
+  panel-only "Err 16"); `probe_emissions()` sends the app's hidden `0x0C` query and logs the reply.
+
 ### Heater Fault Codes
 | Code | Fault | Code | Fault |
 |------|-------|------|-------|

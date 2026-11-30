@@ -63,30 +63,118 @@ bool VelitHeater::has_fresh_data() const {
          (millis() - this->last_valid_rx_ms_) < STALE_TIMEOUT_MS;
 }
 
-float VelitHeater::get_voltage() const { return this->has_fresh_data() ? this->voltage_ : NAN; }
-float VelitHeater::get_fan_rpm() const { return this->has_fresh_data() ? this->fan_rpm_ : NAN; }
-float VelitHeater::get_altitude() const { return this->has_fresh_data() ? this->altitude_ : NAN; }
+bool VelitHeater::has_fresh_sensor_data() const {
+  return this->last_sensor_rx_ms_ != 0 &&
+         (millis() - this->last_sensor_rx_ms_) < STALE_TIMEOUT_MS;
+}
+
+float VelitHeater::get_voltage() const { return this->has_fresh_sensor_data() ? this->voltage_ : NAN; }
+float VelitHeater::get_fan_rpm() const { return this->has_fresh_sensor_data() ? this->fan_rpm_ : NAN; }
+float VelitHeater::get_altitude() const { return this->has_fresh_sensor_data() ? this->altitude_ : NAN; }
 
 void VelitHeater::loop() {
   uint32_t now = millis();
+  bool connected = this->is_connected();
 
-  // Process command queue first
-  if (!this->command_queue_.empty() &&
-      (now - this->last_command_ms_) >= COMMAND_THROTTLE_MS) {
+  // Stale data: republish once per outage so the climate entity drops its
+  // action / current temperature (latches are cleared by the parsers)
+  bool status_stale = this->last_valid_rx_ms_ != 0 && !this->has_fresh_data();
+  bool sensor_stale = this->last_sensor_rx_ms_ != 0 && !this->has_fresh_sensor_data();
+  if ((status_stale && !this->stale_status_published_) ||
+      (sensor_stale && !this->stale_sensor_published_)) {
+    ESP_LOGW(TAG, "No valid %s reply for %u s, marking data stale",
+             status_stale ? "status" : "sensor", (unsigned) (STALE_TIMEOUT_MS / 1000));
+    this->stale_status_published_ = status_stale;
+    this->stale_sensor_published_ = sensor_stale;
+    this->publish_state_();
+  }
+
+  // Start guard timers
+  if (this->start_locked_out_ && (now - this->lockout_start_ms_) >= this->start_lockout_ms_) {
+    // One strike left: a single further unlit start locks out again, rather
+    // than allowing a fresh pair every lockout period all night.
+    ESP_LOGW(TAG, "Start lockout expired (one more unlit start re-locks)");
+    this->start_locked_out_ = false;
+    this->failed_starts_ = this->max_failed_starts_ > 0 ? this->max_failed_starts_ - 1 : 0;
+    this->last_failed_start_ms_ = now;
+  }
+  if (!this->start_locked_out_ && this->failed_starts_ > 0 &&
+      (now - this->last_failed_start_ms_) >= FAILED_START_FORGET_MS) {
+    this->failed_starts_ = 0;
+  }
+
+  // An Off that could not be delivered is not kept forever: hours later it
+  // would shut down a heater someone has since started on purpose.
+  if (this->shutdown_pending_ && (now - this->shutdown_requested_ms_) >= SHUTDOWN_PENDING_MAX_MS) {
+    ESP_LOGE(TAG, "Shutdown not confirmed within %u s, giving up", (unsigned) (SHUTDOWN_PENDING_MAX_MS / 1000));
+    this->shutdown_pending_ = false;
+  }
+
+  if (!connected)
+    return;
+
+  // One clock for every write: the heater's BLE module needs the spacing
+  // between any two frames, not just between two commands.
+  if ((now - this->last_tx_ms_) < COMMAND_THROTTLE_MS)
+    return;
+
+  // Shutdown first, and resent until the heater leaves Normal. A single
+  // fire-and-forget Off lost to a BLE drop left the burner running.
+  if (this->shutdown_pending_) {
+    // Only a status that answers a query sent AFTER the shutdown counts; a
+    // reply already in flight describes the heater before it.
+    bool status_since = this->state_received_ && this->shutdown_tries_ > 0 &&
+                        static_cast<int32_t>(this->status_reply_query_ms_ - this->shutdown_sent_ms_) > 0;
+    bool still_running = this->machine_state_ == STATE_NORMAL || this->machine_state_ == STATE_OVERTEMP;
+    if (status_since && !still_running) {
+      ESP_LOGI(TAG, "Shutdown confirmed");
+      this->shutdown_pending_ = false;
+      this->shutdown_failed_ = false;
+    } else if (this->shutdown_tries_ == 0 || (now - this->shutdown_sent_ms_) >= SHUTDOWN_RESEND_MS) {
+      if (this->shutdown_tries_ >= SHUTDOWN_MAX_TRIES) {
+        ESP_LOGE(TAG, "Shutdown sent %u times, heater still running; giving up", this->shutdown_tries_);
+        this->shutdown_pending_ = false;
+        this->shutdown_failed_ = true;
+      } else {
+        this->shutdown_tries_++;
+        ESP_LOGI(TAG, "Sending shutdown (try %u)", this->shutdown_tries_);
+        this->send_command_(FUNC_SHUTDOWN, (uint8_t) 0x00);
+        this->shutdown_sent_ms_ = now;
+        this->last_user_command_ms_ = now;
+        return;
+      }
+    }
+  }
+
+  // Fuel prime: explicit stop after 30 s, resent until the heater echoes it
+  if (this->prime_active_ && (now - this->prime_start_ms_) >= PRIME_DURATION_MS &&
+      (this->prime_stop_tries_ == 0 || (now - this->prime_stop_sent_ms_) >= PRIME_STOP_RESEND_MS)) {
+    if (this->prime_stop_tries_ >= PRIME_STOP_MAX_TRIES) {
+      ESP_LOGE(TAG, "Fuel prime stop not acknowledged after %u tries", this->prime_stop_tries_);
+      this->prime_active_ = false;
+    } else {
+      this->prime_stop_tries_++;
+      ESP_LOGI(TAG, "Stopping fuel prime (try %u)", this->prime_stop_tries_);
+      this->send_command_(FUNC_STOP_PRIME, (uint8_t) 0x00);
+      this->prime_stop_sent_ms_ = now;
+      this->last_user_command_ms_ = now;
+      return;
+    }
+  }
+
+  // Command queue next
+  if (!this->command_queue_.empty()) {
     auto &cmd = this->command_queue_.front();
     this->send_command_(cmd.func, cmd.data.data(), cmd.data.size());
     this->command_queue_.erase(this->command_queue_.begin());
-    this->last_command_ms_ = now;
     return;
   }
 
   // Housekeeping once per connection, between poll cycles: clock sync as soon
   // as time is available, then the firmware query after the first status.
-  if (this->is_connected() && this->poll_phase_ >= 2 &&
-      (now - this->last_command_ms_) >= COMMAND_THROTTLE_MS) {
+  if (this->poll_phase_ >= 2) {
     if (!this->clock_synced_ && (now - this->last_poll_ms_) >= POLL_INTERVAL_MS) {
       this->clock_synced_ = this->send_clock_sync_();
-      this->last_command_ms_ = now;
       return;
     }
     // Right after connecting the heater can answer FFFF for the version, so
@@ -99,26 +187,15 @@ void VelitHeater::loop() {
       this->firmware_requested_ = true;
       this->firmware_tries_++;
       this->firmware_query_ms_ = now;
-      this->last_command_ms_ = now;
       return;
     }
   }
 
-  // Stale data: republish so the climate entity drops its current temperature
-  if (this->last_valid_rx_ms_ != 0 && !this->has_fresh_data() && this->climate_ != nullptr &&
-      !std::isnan(this->climate_->current_temperature)) {
-    ESP_LOGW(TAG, "No valid reply for %u s, marking data stale", (unsigned) (STALE_TIMEOUT_MS / 1000));
-    this->publish_state_();
-  }
-
   // Poll cycle: query status (0x0A) then sensors (0x0B)
-  if (this->poll_phase_ < 2 &&
-      this->handles_discovered_ &&
-      this->notifications_enabled_ &&
-      this->command_queue_.empty() &&
-      (now - this->last_poll_ms_) >= POLL_INTERVAL_MS) {
+  if (this->poll_phase_ < 2 && (now - this->last_poll_ms_) >= POLL_INTERVAL_MS) {
 
     if (this->poll_phase_ == 0) {
+      this->last_status_query_tx_ms_ = now;
       this->send_query_(FUNC_QUERY_STATUS);
     } else if (this->poll_phase_ == 1) {
       this->send_query_(FUNC_QUERY_SENSORS);
@@ -143,6 +220,18 @@ void VelitHeater::gattc_event_handler(esp_gattc_cb_event_t event,
         this->firmware_tries_ = 0;
       }
       this->poll_phase_ = 2;
+      // Queued commands are stale by the time the link is back. A pending
+      // shutdown is the exception: it is sent again as soon as we reconnect.
+      if (!this->command_queue_.empty()) {
+        ESP_LOGW(TAG, "Dropping %u queued command(s)", (unsigned) this->command_queue_.size());
+        this->command_queue_.clear();
+      }
+      this->shutdown_tries_ = 0;
+      this->prime_stop_tries_ = 0;
+      // A start that never reached Normal may have been in the dropped queue;
+      // don't let it adopt a later panel start.
+      if (this->start_attempt_active_ && !this->start_seen_normal_)
+        this->start_attempt_active_ = false;
       break;
     }
 
@@ -252,6 +341,7 @@ void VelitHeater::send_command_(uint8_t func, const uint8_t *data, uint8_t data_
       ESP_GATT_WRITE_TYPE_RSP,
       ESP_GATT_AUTH_REQ_NONE);
 
+  this->last_tx_ms_ = millis();
   if (status != ESP_OK) {
     ESP_LOGE(TAG, "BLE write failed: %d", status);
   }
@@ -262,6 +352,11 @@ void VelitHeater::send_command_(uint8_t func, uint8_t value) {
 }
 
 void VelitHeater::queue_command_(uint8_t func, uint8_t value) {
+  if (!this->is_connected()) {
+    // Was: queued, then popped and dropped with only a log line
+    ESP_LOGW(TAG, "Command 0x%02X ignored: heater not connected", func);
+    return;
+  }
   this->command_queue_.push_back({func, {value}});
   this->last_user_command_ms_ = millis();
 }
@@ -349,6 +444,13 @@ void VelitHeater::handle_notification_(const uint8_t *data, uint16_t length) {
     case FUNC_SHUTDOWN:
       ESP_LOGI(TAG, "Shutdown acknowledged");
       break;
+    case FUNC_START_PRIME:
+      ESP_LOGI(TAG, "Fuel prime start acknowledged");
+      break;
+    case FUNC_STOP_PRIME:
+      ESP_LOGI(TAG, "Fuel prime stop acknowledged");
+      this->prime_active_ = false;
+      break;
     case FUNC_SET_MODE:
       ESP_LOGI(TAG, "Mode set acknowledged: 0x%02X", payload_len > 0 ? payload[0] : 0);
       break;
@@ -376,7 +478,7 @@ void VelitHeater::handle_notification_(const uint8_t *data, uint16_t length) {
       break;
     default:
       // Unrecognised function: log the payload for protocol discovery
-      ESP_LOGD(TAG, "Response for func 0x%02X: %s", func,
+      ESP_LOGI(TAG, "Response for func 0x%02X: %s", func,
                format_hex_pretty(payload, payload_len).c_str());
       break;
   }
@@ -440,6 +542,11 @@ void VelitHeater::parse_status_(const uint8_t *data, uint8_t len) {
 
   this->state_received_ = true;
   this->last_valid_rx_ms_ = millis();
+  this->status_reply_query_ms_ = this->last_status_query_tx_ms_;
+  this->stale_status_published_ = false;
+  if (this->machine_state_ != STATE_NORMAL && this->machine_state_ != STATE_OVERTEMP)
+    this->shutdown_failed_ = false;
+  this->track_start_attempt_();
 
   if (changed) {
     this->publish_state_();
@@ -457,10 +564,19 @@ void VelitHeater::parse_sensors_(const uint8_t *data, uint8_t len) {
   // Fault code (same as status)
   this->fault_code_ = data[0];
 
-  // Voltage: ÷10 for Volts
+  // Voltage: ÷10 for Volts. Below 9 V it is the pre-first-run placeholder
+  // (see VOLTAGE_PLACEHOLDER_MAX_RAW), and casing/outlet are placeholders too.
   uint16_t volt_raw = (data[1] << 8) | data[2];
-  if (volt_raw != SENSOR_UNAVAILABLE)
+  bool placeholder = volt_raw != SENSOR_UNAVAILABLE && volt_raw < VOLTAGE_PLACEHOLDER_MAX_RAW;
+  if (placeholder != this->ecu_placeholder_) {
+    this->ecu_placeholder_ = placeholder;
+    ESP_LOGI(TAG, "ECU telemetry: %s", placeholder ? "placeholder (not run since power-up)" : "live");
+  }
+  if (placeholder) {
+    this->voltage_ = NAN;
+  } else if (volt_raw != SENSOR_UNAVAILABLE) {
     this->voltage_ = volt_raw / 10.0f;
+  }
 
   // Fan RPM
   uint16_t rpm = (data[3] << 8) | data[4];
@@ -476,11 +592,16 @@ void VelitHeater::parse_sensors_(const uint8_t *data, uint8_t len) {
   // of combustion. Same encoding as the inlet. Before the ECU's first run after
   // a power cycle they read a low placeholder (about -12 °C / 10 °F).
   uint16_t casing_raw = (data[7] << 8) | data[8];
-  if (casing_raw != SENSOR_UNAVAILABLE)
-    this->casing_temp_c_ = this->raw_temp_to_c_(casing_raw);
   uint16_t outlet_raw = (data[9] << 8) | data[10];
-  if (outlet_raw != SENSOR_UNAVAILABLE)
-    this->outlet_temp_c_ = this->raw_temp_to_c_(outlet_raw);
+  if (placeholder) {
+    this->casing_temp_c_ = NAN;
+    this->outlet_temp_c_ = NAN;
+  } else {
+    if (casing_raw != SENSOR_UNAVAILABLE)
+      this->casing_temp_c_ = this->raw_temp_to_c_(casing_raw);
+    if (outlet_raw != SENSOR_UNAVAILABLE)
+      this->outlet_temp_c_ = this->raw_temp_to_c_(outlet_raw);
+  }
 
   // Altitude in the heater's unit (ft in °F mode, m in °C mode)
   uint16_t alt = (data[11] << 8) | data[12];
@@ -492,7 +613,9 @@ void VelitHeater::parse_sensors_(const uint8_t *data, uint8_t len) {
   }
 
   this->sensors_valid_ = true;
-  this->last_valid_rx_ms_ = millis();
+  this->last_sensor_rx_ms_ = millis();
+  this->stale_sensor_published_ = false;
+  this->track_start_attempt_();
 
   // Climate entity current temp (publish_state_ skips it if nothing changed)
   this->publish_state_();
@@ -506,15 +629,87 @@ float VelitHeater::raw_temp_to_c_(uint16_t raw) const {
 }
 
 float VelitHeater::get_inlet_temp_c() const {
-  return this->has_fresh_data() ? this->inlet_temp_c_ : NAN;
+  return this->has_fresh_sensor_data() ? this->inlet_temp_c_ : NAN;
 }
 
 float VelitHeater::get_casing_temp_c() const {
-  return this->has_fresh_data() ? this->casing_temp_c_ : NAN;
+  return this->has_fresh_sensor_data() ? this->casing_temp_c_ : NAN;
 }
 
 float VelitHeater::get_outlet_temp_c() const {
-  return this->has_fresh_data() ? this->outlet_temp_c_ : NAN;
+  return this->has_fresh_sensor_data() ? this->outlet_temp_c_ : NAN;
+}
+
+void VelitHeater::track_start_attempt_() {
+  if (!this->start_attempt_active_ || !this->state_received_)
+    return;
+  uint32_t now = millis();
+  uint8_t st = this->machine_state_;
+
+  if (!this->start_seen_normal_) {
+    // The heater ignores a start in some states; nothing was pumped
+    if ((now - this->start_ms_) >= START_ACK_WINDOW_MS) {
+      ESP_LOGW(TAG, "Start not taken up within %u s", (unsigned) (START_ACK_WINDOW_MS / 1000));
+      this->start_attempt_active_ = false;
+      return;
+    }
+    if (st != STATE_NORMAL)
+      return;
+    this->start_seen_normal_ = true;
+    this->start_normal_ms_ = now;
+  }
+  uint32_t in_normal_ms = now - this->start_normal_ms_;
+
+  float casing = this->casing_temp_c_;  // NAN while the ECU reports placeholders
+  if (!std::isnan(casing)) {
+    if (std::isnan(this->start_min_casing_c_) || casing < this->start_min_casing_c_)
+      this->start_min_casing_c_ = casing;
+    if (casing >= LIT_CASING_MIN_C && (casing - this->start_min_casing_c_) >= LIT_CASING_RISE_C) {
+      ESP_LOGI(TAG, "Burner lit (casing %.0f °C, rose %.0f °C)", casing, casing - this->start_min_casing_c_);
+      this->start_attempt_active_ = false;
+      this->failed_starts_ = 0;
+      return;
+    }
+  }
+
+  bool new_fault = this->fault_code_ != 0 && this->fault_code_ != this->start_fault_;
+  bool stopped = st == STATE_STANDBY || st == STATE_COOLING_DOWN;
+  if (!new_fault && !stopped) {
+    if (in_normal_ms >= START_ASSUME_LIT_MS) {
+      ESP_LOGI(TAG, "Burner assumed lit: %u min in Normal with no fault", (unsigned) (in_normal_ms / 60000));
+      this->start_attempt_active_ = false;
+      this->failed_starts_ = 0;
+    }
+    return;
+  }
+
+  this->start_attempt_active_ = false;
+  if (!new_fault && in_normal_ms < START_CANCEL_WINDOW_MS) {
+    ESP_LOGI(TAG, "Start cancelled %u s after reaching Normal (no fault); not counted",
+             (unsigned) (in_normal_ms / 1000));
+    return;
+  }
+  if (std::isnan(this->start_min_casing_c_)) {
+    ESP_LOGW(TAG, "Start ended with no casing reading; not counted");
+    return;
+  }
+  this->failed_starts_++;
+  this->last_failed_start_ms_ = now;
+  ESP_LOGW(TAG, "Start ended without lighting after %u s (%s; %u in a row)",
+           (unsigned) (in_normal_ms / 1000), new_fault ? "fault" : "stopped", this->failed_starts_);
+  if (this->max_failed_starts_ > 0 && this->failed_starts_ >= this->max_failed_starts_) {
+    this->start_locked_out_ = true;
+    this->lockout_start_ms_ = now;
+    ESP_LOGE(TAG, "Start LOCKED OUT for %u min: %u starts in a row did not light. "
+                  "Check fuel before clearing; unburnt fuel may be pooled in the burner.",
+             (unsigned) (this->start_lockout_ms_ / 60000), this->failed_starts_);
+  }
+}
+
+void VelitHeater::reset_start_lockout() {
+  ESP_LOGW(TAG, "Start lockout cleared by request");
+  this->start_locked_out_ = false;
+  this->failed_starts_ = 0;
 }
 
 void VelitHeater::publish_state_() {
@@ -540,12 +735,15 @@ void VelitHeater::publish_state_() {
   } else {
     action = climate::CLIMATE_ACTION_IDLE;  // Overtemp Standby, Clean Complete
   }
+  // No status for a minute: we no longer know that it is heating
+  if (!fresh && action != climate::CLIMATE_ACTION_OFF)
+    action = climate::CLIMATE_ACTION_IDLE;
 
 
   float target = this->fahrenheit_mode_
       ? (static_cast<float>(this->set_temp_raw_) - 32.0f) * 5.0f / 9.0f
       : static_cast<float>(this->set_temp_raw_);
-  float current = (fresh && this->sensors_valid_) ? this->inlet_temp_c_ : NAN;
+  float current = (this->has_fresh_sensor_data() && this->sensors_valid_) ? this->inlet_temp_c_ : NAN;
 
   // Skip the publish if nothing HA shows has changed (was every poll)
   auto same = [](float a, float b) {
@@ -583,18 +781,62 @@ void VelitHeater::publish_state_() {
 // ---- Control methods ----
 
 void VelitHeater::startup() {
+  if (!this->is_connected()) {
+    ESP_LOGW(TAG, "Start ignored: heater not connected");
+    return;
+  }
+  if (this->start_locked_out_) {
+    ESP_LOGE(TAG, "Start refused: locked out after %u starts that did not light", this->failed_starts_);
+    return;
+  }
+  if (!this->state_received_) {
+    ESP_LOGW(TAG, "Start ignored: no status from the heater yet");
+    return;
+  }
+  uint8_t st = this->machine_state_;
+  if (st == STATE_NORMAL || st == STATE_COOLING_DOWN || st == STATE_CLEANING) {
+    ESP_LOGW(TAG, "Start ignored in state %d", st);
+    return;
+  }
+  if (this->start_attempt_active_ && !this->start_seen_normal_ &&
+      (millis() - this->start_ms_) < START_DOUBLE_TAP_MS) {
+    ESP_LOGW(TAG, "Start ignored: one was sent %u s ago", (unsigned) ((millis() - this->start_ms_) / 1000));
+    return;
+  }
   // The startup data byte is the work mode; sending Manual (0x01) while the
   // heater is in Thermostat mode switched it to Manual (velit-hass 4c30cd6).
   uint8_t mode = (this->work_mode_ == MODE_THERMOSTAT) ? MODE_THERMOSTAT : MODE_MANUAL;
   ESP_LOGI(TAG, "Starting heater (%s mode)", mode == MODE_THERMOSTAT ? "thermostat" : "manual");
+  this->shutdown_pending_ = false;
+  this->start_attempt_active_ = true;
+  this->start_seen_normal_ = false;
+  this->start_ms_ = millis();
+  this->start_min_casing_c_ = NAN;
+  this->start_fault_ = this->fault_code_;
   this->queue_command_(FUNC_STARTUP, mode);
 }
 
 void VelitHeater::startup_manual() { this->startup(); }
 
 void VelitHeater::shutdown() {
-  ESP_LOGI(TAG, "Shutting down heater");
-  this->queue_command_(FUNC_SHUTDOWN, 0x00);
+  // Not queued: loop() sends it ahead of everything else and keeps resending
+  // until the heater reports it has left Normal, across a BLE reconnect too.
+  this->start_attempt_active_ = false;  // a commanded stop is not a failed light
+  bool known_off = this->last_valid_rx_ms_ != 0 &&
+                   (this->machine_state_ == STATE_STANDBY || this->machine_state_ == STATE_COOLING_DOWN);
+  if (!this->is_connected() && known_off) {
+    // Holding it would shut down a heater started from the panel meanwhile
+    ESP_LOGW(TAG, "Shutdown not held: link is down and the heater was already off");
+    return;
+  }
+  ESP_LOGI(TAG, "Shutting down heater%s", this->is_connected() ? "" : " (not connected; will send on reconnect)");
+  this->shutdown_failed_ = false;
+  this->shutdown_pending_ = true;
+  this->shutdown_tries_ = 0;
+  this->shutdown_requested_ms_ = millis();
+  for (auto it = this->command_queue_.begin(); it != this->command_queue_.end();) {
+    it = (it->func == FUNC_STARTUP) ? this->command_queue_.erase(it) : it + 1;
+  }
 }
 
 void VelitHeater::set_mode(uint8_t mode) {
@@ -618,7 +860,11 @@ void VelitHeater::set_target_temp_f(uint8_t temp_f) {
 
 void VelitHeater::set_target_temp_c(float temp_c) {
   if (this->fahrenheit_mode_) {
-    this->set_target_temp_f(static_cast<uint8_t>(roundf((temp_c * 9.0f / 5.0f) + 32.0f)));
+    // Clamp before the cast: an out-of-range float wrapped in uint8_t
+    float f = roundf((temp_c * 9.0f / 5.0f) + 32.0f);
+    if (f < HEATER_TEMP_MIN_F) f = HEATER_TEMP_MIN_F;
+    if (f > HEATER_TEMP_MAX_F) f = HEATER_TEMP_MAX_F;
+    this->set_target_temp_f(static_cast<uint8_t>(f));
     return;
   }
   float c = roundf(temp_c);
@@ -639,13 +885,37 @@ void VelitHeater::stop_ventilation() {
 }
 
 void VelitHeater::start_fuel_prime() {
-  ESP_LOGI(TAG, "Starting fuel prime (30s auto-stop)");
+  if (!this->is_connected()) {
+    ESP_LOGW(TAG, "Fuel prime ignored: heater not connected");
+    return;
+  }
+  ESP_LOGI(TAG, "Starting fuel prime (stop is sent after 30 s)");
   this->queue_command_(FUNC_START_PRIME, 0x00);
+  this->prime_active_ = true;
+  this->prime_stop_tries_ = 0;
+  this->prime_start_ms_ = millis();
 }
 
 void VelitHeater::stop_fuel_prime() {
+  // Goes through the acknowledged path in loop(): due now, resent until echoed
   ESP_LOGI(TAG, "Stopping fuel prime");
-  this->queue_command_(FUNC_STOP_PRIME, 0x00);
+  this->prime_active_ = true;
+  this->prime_stop_tries_ = 0;
+  this->prime_start_ms_ = millis() - PRIME_DURATION_MS;
+}
+
+void VelitHeater::resend_setpoint() {
+  if (!this->state_received_) {
+    ESP_LOGW(TAG, "Setpoint resend ignored: no status yet");
+    return;
+  }
+  ESP_LOGI(TAG, "Re-sending setpoint %d unchanged", this->set_temp_raw_);
+  this->queue_command_(FUNC_SET_TEMP, this->set_temp_raw_);
+}
+
+void VelitHeater::probe_emissions() {
+  ESP_LOGI(TAG, "Probing emissions query (0x0C)");
+  this->queue_command_(FUNC_QUERY_EMISSIONS, 0x00);
 }
 
 void VelitHeater::start_cleaning() {

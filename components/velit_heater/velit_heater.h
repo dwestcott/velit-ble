@@ -39,6 +39,8 @@ static const uint8_t FUNC_STOP_PRIME     = 0x06;
 static const uint8_t FUNC_SET_GEAR       = 0x07;
 static const uint8_t FUNC_SET_TEMP       = 0x08;
 static const uint8_t FUNC_CLEANING       = 0x09;
+// Hidden app "Heater Dashboard" query (CO/HC/NOx/O2); untested on fw 3.80
+static const uint8_t FUNC_QUERY_EMISSIONS = 0x0C;
 
 // Function codes — Queries
 static const uint8_t FUNC_QUERY_STATUS   = 0x0A;
@@ -80,6 +82,37 @@ static const uint32_t FAST_POLL_AFTER_COMMAND_MS = 60000;
 
 // Sensor unavailable marker
 static const uint16_t SENSOR_UNAVAILABLE = 0xFFFF;
+
+// After a power cycle and before its first run the heater reports a placeholder
+// supply voltage (0.0 / 4.6 / 6.7-6.9 V seen) together with placeholder
+// casing/outlet temps. Below this (raw, 0.1 V) the three are not measurements.
+static const uint16_t VOLTAGE_PLACEHOLDER_MAX_RAW = 90;
+
+// Shutdown is resent until the heater leaves Normal / Overtemp Standby.
+static const uint32_t SHUTDOWN_RESEND_MS = 8000;
+static const uint8_t SHUTDOWN_MAX_TRIES = 5;
+static const uint32_t SHUTDOWN_PENDING_MAX_MS = 300000;  // drop an unsent Off after 5 min (< the ~6 min cool-down)
+
+// Fuel prime: explicit stop this long after start, resent until acknowledged.
+static const uint32_t PRIME_DURATION_MS = 30000;
+static const uint32_t PRIME_STOP_RESEND_MS = 2000;
+static const uint8_t PRIME_STOP_MAX_TRIES = 3;
+
+// Start guard. The ECU pumps fuel through the glow phase before flame is
+// confirmed and has no retry cap of its own (firmware RE 2026-11-29), so
+// repeated starts that don't light flood the burner. A start counts as lit
+// once the casing is this hot AND has risen this much from its low point.
+static const float LIT_CASING_MIN_C = 65.0f;
+static const float LIT_CASING_RISE_C = 30.0f;
+static const uint32_t START_ACK_WINDOW_MS = 120000;       // must reach Normal within this
+// A clean stop (no fault) this soon after reaching Normal is someone cancelling
+// from the panel/app, not a failed light: light-off is 3-4 min after start.
+static const uint32_t START_CANCEL_WINDOW_MS = 180000;
+// Still in Normal with no fault after this long: it is burning, whatever the
+// casing rule says (hot restarts, low gears).
+static const uint32_t START_ASSUME_LIT_MS = 1200000;
+static const uint32_t START_DOUBLE_TAP_MS = 15000;
+static const uint32_t FAILED_START_FORGET_MS = 21600000;  // 6 h without a failure clears the count
 
 // Minimum valid response length
 static const uint8_t MIN_RESPONSE_LEN = 16;
@@ -130,6 +163,10 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   // Settled states (Standby, Normal, Overtemp Standby) poll at this slower
   // rate; transitions and the minute after a command use update_interval.
   void set_idle_interval(uint32_t ms) { this->idle_interval_ms_ = ms; }
+  // Start guard: lock out startup() after this many consecutive starts that
+  // never lit (0 = disabled), for this long.
+  void set_max_failed_starts(uint8_t n) { this->max_failed_starts_ = n; }
+  void set_start_lockout(uint32_t ms) { this->start_lockout_ms_ = ms; }
 
   // Control methods
   void startup();         // starts in the heater's current mode (Manual/Thermostat)
@@ -144,11 +181,25 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   void start_fuel_prime();
   void stop_fuel_prime();
   void start_cleaning();
+  // Re-send the current setpoint unchanged (clears the panel-only "Err 16"
+  // frozen-inlet condition per velit-hass #64)
+  void resend_setpoint();
+  // One-off 0x0C query; the reply is logged at INFO for protocol discovery
+  void probe_emissions();
+  // Start guard
+  bool is_start_locked_out() const { return this->start_locked_out_; }
+  // An Off was sent the maximum number of times and the heater kept running
+  bool is_shutdown_failed() const { return this->shutdown_failed_; }
+  uint8_t get_failed_starts() const { return this->failed_starts_; }
+  void reset_start_lockout();
 
   // State getters
   bool is_connected() const { return this->handles_discovered_ && this->notifications_enabled_; }
   bool is_running() const { return machine_state_ == STATE_NORMAL; }
-  bool has_fresh_data() const;
+  bool has_fresh_data() const;         // status (0x0A) replies
+  bool has_fresh_sensor_data() const;  // sensor (0x0B) replies
+  // True while the heater reports its pre-first-run placeholder telemetry
+  bool is_ecu_placeholder() const { return this->ecu_placeholder_; }
   uint8_t get_mode() const { return work_mode_; }
   uint8_t get_gear() const { return current_gear_; }
   uint8_t get_fault() const { return fault_code_; }
@@ -193,6 +244,9 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   // Publish the climate entity (only when something HA shows has changed)
   void publish_state_();
 
+  // Start guard bookkeeping, run after every status/sensor reply
+  void track_start_attempt_();
+
   // Raw temperature reading -> °C, honouring the heater's unit
   float raw_temp_to_c_(uint16_t raw) const;
 
@@ -213,6 +267,8 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   uint32_t last_poll_ms_{0};
   uint32_t last_cycle_ms_{0};
   uint32_t last_valid_rx_ms_{0};
+  uint32_t last_sensor_rx_ms_{0};
+  uint32_t last_tx_ms_{0};  // every write (query or command) is spaced from this
   uint32_t idle_interval_ms_{15000};
   static const uint32_t POLL_INTERVAL_MS = 800;
 
@@ -233,6 +289,38 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   float outlet_temp_c_{NAN};
   float altitude_{NAN};
   bool sensors_valid_{false};
+  bool ecu_placeholder_{false};
+
+  // Shutdown pending until confirmed
+  bool shutdown_pending_{false};
+  uint8_t shutdown_tries_{0};
+  uint32_t shutdown_requested_ms_{0};
+  uint32_t shutdown_sent_ms_{0};
+  bool shutdown_failed_{false};
+  uint32_t last_status_query_tx_ms_{0};
+  uint32_t status_reply_query_ms_{0};  // tx time of the query the last status answered
+  bool stale_status_published_{false};
+  bool stale_sensor_published_{false};
+
+  // Fuel prime auto-stop
+  bool prime_active_{false};
+  uint8_t prime_stop_tries_{0};
+  uint32_t prime_start_ms_{0};
+  uint32_t prime_stop_sent_ms_{0};
+
+  // Start guard
+  uint8_t max_failed_starts_{2};
+  uint32_t start_lockout_ms_{3600000};
+  bool start_attempt_active_{false};
+  bool start_seen_normal_{false};
+  uint32_t start_ms_{0};
+  uint32_t start_normal_ms_{0};
+  uint8_t start_fault_{0};
+  float start_min_casing_c_{NAN};
+  uint8_t failed_starts_{0};
+  uint32_t last_failed_start_ms_{0};
+  bool start_locked_out_{false};
+  uint32_t lockout_start_ms_{0};
 
   // Device uses Fahrenheit (detected from setpoint range)
   bool fahrenheit_mode_{true};
@@ -251,7 +339,6 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
     std::vector<uint8_t> data;
   };
   std::vector<PendingCommand> command_queue_;
-  uint32_t last_command_ms_{0};
   uint32_t last_user_command_ms_{0};
   void queue_command_(uint8_t func, uint8_t value);
   static const uint32_t COMMAND_THROTTLE_MS = 400;

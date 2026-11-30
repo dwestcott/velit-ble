@@ -179,6 +179,11 @@ velit_heater:
   ble_client_id: velit_heater_ble
   update_interval: 5s
   idle_interval: 15s
+  # Start guard (v0.5.8): counts starts in a row where the casing never got
+  # hot. With max_failed_starts > 0, startup() is then refused for
+  # start_lockout (the heater's own panel still works). 0 = count only.
+  max_failed_starts: 0
+  start_lockout: 60min
 
 # =============================================================================
 # SENSORS
@@ -344,3 +349,22 @@ binary_sensor:
     device_class: connectivity
     lambda: |-
       return id(velit_heater_controller).is_connected();
+
+  # v0.5.8 — start guard tripped / an Off was not obeyed / pre-first-run telemetry
+  - platform: template
+    name: "Velit Heater Start Locked Out"
+    device_class: problem
+    lambda: |-
+      return id(velit_heater_controller).is_start_locked_out();
+
+  - platform: template
+    name: "Velit Heater Shutdown Failed"
+    device_class: problem
+    lambda: |-
+      return id(velit_heater_controller).is_shutdown_failed();
+
+  - platform: template
+    name: "Velit Heater ECU Awaiting First Run"
+    entity_category: diagnostic
+    lambda: |-
+      return id(velit_heater_controller).is_ecu_placeholder();

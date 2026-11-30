@@ -187,7 +187,7 @@ All 16-bit fields are big-endian. `0xFFFF` = sensor unavailable.
 |--------|-------|------------|
 | 0 | Fault Code | Same as 0x0A |
 | 1-2 | Supply Voltage | ÷10 for Volts (e.g., 0x0075 = 11.7V) |
-| 3-4 | Fan RPM | Direct value. ⚠ Read **0 in every run** (HA history, 10 runs in Oct 2026, ~4.5 h in Normal); velit-hass dropped it as unpopulated. Pending a check against a live run with the hex payload logging (v0.5.3) |
+| 3-4 | Fan RPM | Direct value. Reads **0 on ECU firmware 3.x**: the ECU measures RPM but writes a hard zero into its telemetry frame (disassembly, 2026-11-30); ECU 6.x publishes it. Whether the timer module relays the 6.x value to BLE is untested |
 | 5-6 | Inlet Temp | °F mode: raw - 60 = °F |
 | 7-8 | Casing Temp | °F mode: raw - 60 = °F |
 | 9-10 | Outlet Temp | °F mode: raw - 60 = °F |
