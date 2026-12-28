@@ -48,21 +48,24 @@ Byte:   0     1     2     3     4     5     6     7     8
 | `0x03` | Set Point | R/W | °C: 17-30, °F: 63-86 | Device unit preserved |
 | `0x04` | Fan Speed | R/W | 1-5 | TURBO auto-sets to 5 |
 | `0x07` | Ambient Temp | R | °C value (read-only) | |
-| `0x0B` | Fault Info | R | Raw fault data | Format unconfirmed |
+| `0x0B` | Fault Info | R | One byte | `0x00` in all 70 replies we captured; no fault seen yet |
 | `0x10` | Swing | R/W | **`0x01`=ON, `0x02`=OFF** | ⚠️ Corrected 2026-08-03 — previously documented (and coded) the other way round. Hardware-verified on a 3000R: `0x01` starts the vanes oscillating. See [Swing](#swing-0x10) |
 
 ### AC Mode Values (Register 0x02)
 
-| Value | Mode | Notes |
+Results are from our 3000R. The Heat, Fan, preset and Vent rows come from a Velit app capture in which the
+power register read OFF, so they show which values the AC accepts, not how it runs in each mode.
+
+| Value | Mode | On our 3000R |
 |-------|------|-------|
-| `0x01` | Cool | Default cooling mode |
-| `0x02` | Heat | May be rejected on AC-only units |
-| `0x03` | Fan Only | No compressor |
-| `0x04` | ECO | Energy-saving preset |
-| `0x05` | Sleep | Quiet nighttime preset |
-| `0x06` | Turbo | Max cooling, auto-sets fan to 5 |
-| `0x07` | Dehumidify | Dry mode |
-| `0x08` | Vent | Alternate ventilation |
+| `0x01` | Cool | ✅ Works |
+| `0x02` | Heat | ❌ Not accepted: it reported Fan (`0x03`) 0.6 s later (one try) |
+| `0x03` | Fan Only | ✅ Accepted |
+| `0x04` | ECO | ✅ Accepted |
+| `0x05` | Sleep | ✅ Accepted |
+| `0x06` | Turbo | ✅ Accepted, also sets the fan to 5 |
+| `0x07` | Dehumidify | ❔ Not tested; the app never offered it |
+| `0x08` | Vent | ❌ No effect: it stayed on Cool (two tries) |
 
 ### Swing (0x10)
 
@@ -172,8 +175,8 @@ than a hold gesture.
 | 2 | Current Gear | 1-5 |
 | 3 | Set Temperature | Raw value in device unit |
 | 4 | Machine State | 0-5 (see state table) |
-| 5 | Heater Power | Watts |
-| 6 | Pump Frequency | Divide by 10 for Hz |
+| 5 | Heater Power | Meaning unconfirmed: constant `0x50` on firmware 3.80, including during burns |
+| 6 | Pump Frequency | Divide by 10 for Hz. Always 0 on firmware 3.80 |
 
 ## Sensor Query Response (0x0B) — 13 bytes
 
@@ -198,18 +201,17 @@ All 16-bit fields are big-endian. `0xFFFF` = sensor unavailable.
 ## Auto-Start Config (0x0E)
 
 ```
-[HOUR] [MINUTE] [??] [DURATION_min] [ENABLED] [??]
-  03      00     00       B4            01      01
+[HOUR] [MINUTE] [DURATION_min 2B] [ENABLED]
+  03      00         00 B4            01
 ```
 
-- Duration in minutes (e.g., 0xB4 = 180 = 3 hours)
-- Enabled: 0x01 = on
+- 5 bytes, same layout in the `0x0F` reply. Corrected 2026-12-28: the extra trailing byte in the
+  earlier 6-byte note was the checksum's high byte.
+- Duration in minutes, high byte first (e.g., `00 B4` = 180 = 3 hours)
+- Enabled: `0x01` = on
+- Schedules set in the Velit app read back correctly, but we haven't watched one start the heater.
 
 ## Clock Sync (0x10)
-
-With the corrected 2-byte checksum (v0.5.0) the heater answers with a 2-byte notification
-(content logged at DEBUG; meaning not yet known).
-
 
 Sent once at BLE connection to sync the heater's clock. **6 bytes, local time, no
 day-of-week**, as the Velit app sends it (capture 2026-10-21: `12 10 39 1a 0a 15` =
@@ -262,6 +264,6 @@ and got a 2-byte reply, probably a rejection.)
 - **Fahrenheit mode:** `raw - 60 = °F`
 
 ### Unit Detection
-Query current setpoint from status response:
-- Value 16-30 → device in Celsius mode
-- Value 61-86 → device in Fahrenheit mode
+Read the current setpoint (AC register `0x03`, heater status byte 3). The ranges don't overlap:
+- **AC:** 17-30 → Celsius, 63-86 → Fahrenheit
+- **Heater:** 4-37 → Celsius, 40-99 → Fahrenheit
