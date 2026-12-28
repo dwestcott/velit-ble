@@ -39,8 +39,33 @@ void VelitAC::update() {
   this->last_poll_ms_ = 0;  // Force immediate first query
 }
 
+float VelitAC::get_ambient_temp_c() const {
+  bool fresh = this->last_ambient_rx_ms_ != 0 &&
+               (millis() - this->last_ambient_rx_ms_) < STALE_TIMEOUT_MS;
+  return fresh ? this->ambient_c_ : NAN;
+}
+
+float VelitAC::get_target_temp_c() const {
+  float raw = static_cast<float>(this->setpoint_raw_);
+  return this->fahrenheit_mode_ ? (raw - 32.0f) * 5.0f / 9.0f : raw;
+}
+
+uint8_t VelitAC::get_target_temp_f() const {
+  if (this->fahrenheit_mode_)
+    return this->setpoint_raw_;
+  return static_cast<uint8_t>(roundf(this->get_target_temp_c() * 9.0f / 5.0f + 32.0f));
+}
+
 void VelitAC::loop() {
   uint32_t now = millis();
+
+  // Republish once per outage so the climate entity drops its current temperature
+  if (!this->stale_published_ && this->last_ambient_rx_ms_ != 0 &&
+      (now - this->last_ambient_rx_ms_) >= STALE_TIMEOUT_MS) {
+    ESP_LOGW(TAG, "No ambient reply for %u s, marking it unknown", (unsigned) (STALE_TIMEOUT_MS / 1000));
+    this->stale_published_ = true;
+    this->publish_state_();
+  }
 
   // One clock for every write: the AC rejects a frame sent within 400 ms of
   // the previous one, and a set could follow a poll query by a single loop.
@@ -232,10 +257,18 @@ void VelitAC::handle_notification_(const uint8_t *data, uint16_t length) {
       break;
 
     case REG_SETPOINT:
-      if (this->setpoint_f_ != val) {
-        this->setpoint_f_ = val;
+      // The °C and °F ranges don't overlap, so the value gives the unit
+      if (val >= TEMP_MIN_F && val <= TEMP_MAX_F) {
+        this->fahrenheit_mode_ = true;
+        this->setpoint_received_ = true;
+      } else if (val >= TEMP_MIN_C && val <= TEMP_MAX_C) {
+        this->fahrenheit_mode_ = false;
+        this->setpoint_received_ = true;
+      }
+      if (this->setpoint_raw_ != val) {
+        this->setpoint_raw_ = val;
         changed = true;
-        ESP_LOGI(TAG, "Set point: %d°F", val);
+        ESP_LOGI(TAG, "Set point: %d°%s", val, this->fahrenheit_mode_ ? "F" : "C");
       }
       break;
 
@@ -249,6 +282,11 @@ void VelitAC::handle_notification_(const uint8_t *data, uint16_t length) {
 
     case REG_AMBIENT: {
       float new_ambient = static_cast<float>(val);
+      this->last_ambient_rx_ms_ = millis();
+      if (this->stale_published_) {
+        this->stale_published_ = false;
+        changed = true;
+      }
       if (this->ambient_c_ != new_ambient) {
         this->ambient_c_ = new_ambient;
         changed = true;
@@ -331,10 +369,9 @@ void VelitAC::publish_state_() {
     }
 
     // --- Temperatures ---
-    // Set point: stored in °F, HA climate uses °C internally
-    this->climate_->target_temperature = (static_cast<float>(this->setpoint_f_) - 32.0f) * 5.0f / 9.0f;
-    // Ambient: already in °C
-    this->climate_->current_temperature = this->ambient_c_;
+    // HA climate uses °C internally
+    this->climate_->target_temperature = this->get_target_temp_c();
+    this->climate_->current_temperature = this->get_ambient_temp_c();
 
     // --- Fan mode ---
     switch (this->fan_speed_) {
@@ -380,6 +417,26 @@ void VelitAC::set_target_temp_f(uint8_t temp_f) {
   this->command_queue_.push_back({REG_SETPOINT, temp_f});
 }
 
+void VelitAC::set_target_temp_c(float temp_c) {
+  if (!this->setpoint_received_) {
+    ESP_LOGW(TAG, "Set temp ignored: the AC's temperature unit is not known yet");
+    return;
+  }
+  // Clamp before the cast: an out-of-range float wrapped in uint8_t
+  if (this->fahrenheit_mode_) {
+    float f = roundf((temp_c * 9.0f / 5.0f) + 32.0f);
+    if (f < TEMP_MIN_F) f = TEMP_MIN_F;
+    if (f > TEMP_MAX_F) f = TEMP_MAX_F;
+    this->set_target_temp_f(static_cast<uint8_t>(f));
+    return;
+  }
+  float c = roundf(temp_c);
+  if (c < TEMP_MIN_C) c = TEMP_MIN_C;
+  if (c > TEMP_MAX_C) c = TEMP_MAX_C;
+  ESP_LOGI(TAG, "Setting target temp: %d°C", (int) c);
+  this->command_queue_.push_back({REG_SETPOINT, static_cast<uint8_t>(c)});
+}
+
 void VelitAC::set_fan_speed(uint8_t speed) {
   if (speed < 1) speed = 1;
   if (speed > 5) speed = 5;
@@ -394,7 +451,8 @@ void VelitAC::set_swing(bool on) {
 }
 
 void VelitAC::vent_toggle() {
-  ESP_LOGI(TAG, "Toggling vent (momentary)");
+  // No effect on our 3000R (sent twice, the AC stayed in Cool); other models may differ
+  ESP_LOGI(TAG, "Selecting Vent mode");
   this->command_queue_.push_back({REG_MODE, MODE_VENT});
 }
 
@@ -411,18 +469,20 @@ climate::ClimateTraits VelitACClimate::traits() {
   auto traits = climate::ClimateTraits();
 
   traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
-  traits.set_visual_min_temperature(16.1f);   // 61°F in °C
-  traits.set_visual_max_temperature(30.0f);   // 86°F in °C
+  traits.set_visual_min_temperature(TEMP_MIN_C);  // 63°F
+  traits.set_visual_max_temperature(TEMP_MAX_C);  // 86°F
   traits.set_visual_temperature_step(0.5f);   // ~1°F steps
 
   // Supported modes
   traits.set_supported_modes({
       climate::CLIMATE_MODE_OFF,
       climate::CLIMATE_MODE_COOL,
-      climate::CLIMATE_MODE_HEAT,
       climate::CLIMATE_MODE_FAN_ONLY,
-      climate::CLIMATE_MODE_DRY,
   });
+  if (this->supports_heat_)
+    traits.add_supported_mode(climate::CLIMATE_MODE_HEAT);
+  if (this->supports_dry_)
+    traits.add_supported_mode(climate::CLIMATE_MODE_DRY);
 
   // Supported presets (ECO, SLEEP, TURBO mapped to BOOST)
   traits.set_supported_presets({
@@ -514,13 +574,7 @@ void VelitACClimate::control(const climate::ClimateCall &call) {
 
   // Handle target temperature
   if (call.get_target_temperature().has_value()) {
-    float temp_c = *call.get_target_temperature();
-    // Convert °C back to °F for the device
-    // Clamp before the cast: an out-of-range float wrapped in uint8_t
-    float f = roundf((temp_c * 9.0f / 5.0f) + 32.0f);
-    if (f < TEMP_MIN_F) f = TEMP_MIN_F;
-    if (f > TEMP_MAX_F) f = TEMP_MAX_F;
-    this->parent_->set_target_temp_f(static_cast<uint8_t>(f));
+    this->parent_->set_target_temp_c(*call.get_target_temperature());
   }
 
   // Handle custom fan mode

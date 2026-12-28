@@ -70,6 +70,10 @@ static const float TEMP_MAX_C = 30.0f;
 static const uint8_t TEMP_MIN_F = 63;
 static const uint8_t TEMP_MAX_F = 86;
 
+// No ambient reply for this long = stale; reported as unknown instead of the
+// last value forever.
+static const uint32_t STALE_TIMEOUT_MS = 60000;
+
 // Command timing (from community integration)
 static const uint32_t AC_COMMAND_INTERVAL_MS = 400;
 static const uint32_t AC_RESPONSE_TIMEOUT_MS = 3000;
@@ -104,6 +108,7 @@ class VelitAC : public PollingComponent, public ble_client::BLEClientNode {
   void set_power(bool on);
   void set_mode(uint8_t mode);
   void set_target_temp_f(uint8_t temp_f);
+  void set_target_temp_c(float temp_c);  // converts to the AC's display unit
   void set_fan_speed(uint8_t speed);
   void set_swing(bool on);
   void vent_toggle();
@@ -112,9 +117,11 @@ class VelitAC : public PollingComponent, public ble_client::BLEClientNode {
   bool is_connected() const { return this->handles_discovered_ && this->notifications_enabled_; }
   bool is_powered_on() const { return power_state_ == POWER_ON; }
   uint8_t get_mode() const { return mode_state_; }
-  uint8_t get_target_temp_f() const { return setpoint_f_; }
+  bool is_fahrenheit() const { return fahrenheit_mode_; }
+  float get_target_temp_c() const;
+  uint8_t get_target_temp_f() const;
   uint8_t get_fan_speed() const { return fan_speed_; }
-  float get_ambient_temp_c() const { return ambient_c_; }
+  float get_ambient_temp_c() const;  // NAN when stale (see STALE_TIMEOUT_MS)
   bool is_swing_on() const { return swing_state_ == SWING_ON; }
 
  protected:
@@ -144,9 +151,13 @@ class VelitAC : public PollingComponent, public ble_client::BLEClientNode {
   // Device state (from notifications)
   uint8_t power_state_{POWER_OFF};
   uint8_t mode_state_{MODE_COOL};
-  uint8_t setpoint_f_{68};
+  uint8_t setpoint_raw_{68};       // in the AC's display unit
+  bool fahrenheit_mode_{true};     // detected from the setpoint range
+  bool setpoint_received_{false};  // unit unknown until the first setpoint reply
   uint8_t fan_speed_{2};
   float ambient_c_{NAN};  // unknown until the first reply (was 0 °C at every boot)
+  uint32_t last_ambient_rx_ms_{0};
+  bool stale_published_{false};
   uint8_t status_{0};
   uint8_t swing_state_{SWING_OFF};
   bool state_received_{false};
@@ -178,6 +189,9 @@ class VelitACClimate : public climate::Climate, public Component {
   void dump_config() override;
 
   void set_parent(VelitAC *parent) { this->parent_ = parent; }
+  // The 3000R has neither, so both are off unless enabled in YAML
+  void set_supports_heat(bool supported) { this->supports_heat_ = supported; }
+  void set_supports_dry(bool supported) { this->supports_dry_ = supported; }
 
   climate::ClimateTraits traits() override;
   void control(const climate::ClimateCall &call) override;
@@ -185,6 +199,8 @@ class VelitACClimate : public climate::Climate, public Component {
  protected:
   friend class VelitAC;
   VelitAC *parent_{nullptr};
+  bool supports_heat_{false};
+  bool supports_dry_{false};
 };
 
 // Swing switch that delegates to VelitAC
