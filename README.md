@@ -134,6 +134,8 @@ Both devices share the same GATT service (`0xFFE0`) but use completely different
 
 See [PROTOCOL.md](PROTOCOL.md) for the complete reverse-engineered specification.
 
+See [HARDWARE-FINDINGS.md](HARDWARE-FINDINGS.md) for what we have and have not confirmed on a 3000R AC and a 4000P heater.
+
 ## Project Structure
 
 ```
