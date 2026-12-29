@@ -125,6 +125,10 @@ void VelitHeater::loop() {
     // reply already in flight describes the heater before it.
     bool status_since = this->state_received_ && this->shutdown_tries_ > 0 &&
                         static_cast<int32_t>(this->status_reply_query_ms_ - this->shutdown_sent_ms_) > 0;
+    // Off right after a start: Standby may only mean the start has not taken
+    // effect yet, so don't accept it until the Off has been sent a second time.
+    if (this->shutdown_after_start_ && this->shutdown_tries_ < 2 && this->machine_state_ == STATE_STANDBY)
+      status_since = false;
     bool still_running = this->machine_state_ == STATE_NORMAL || this->machine_state_ == STATE_OVERTEMP;
     if (status_since && !still_running) {
       ESP_LOGI(TAG, "Shutdown confirmed");
@@ -141,6 +145,7 @@ void VelitHeater::loop() {
         this->send_command_(FUNC_SHUTDOWN, (uint8_t) 0x00);
         this->shutdown_sent_ms_ = now;
         this->last_user_command_ms_ = now;
+        this->start_confirm_(now);
         return;
       }
     }
@@ -167,6 +172,17 @@ void VelitHeater::loop() {
     auto &cmd = this->command_queue_.front();
     this->send_command_(cmd.func, cmd.data.data(), cmd.data.size());
     this->command_queue_.erase(this->command_queue_.begin());
+    this->start_confirm_(now);
+    return;
+  }
+
+  // Quick status after a command, so the new state shows in about a second
+  if (this->confirm_index_ < CONFIRM_QUERY_COUNT &&
+      (now - this->confirm_from_ms_) >= CONFIRM_QUERY_MS[this->confirm_index_]) {
+    this->confirm_index_++;
+    this->last_status_query_tx_ms_ = now;
+    this->send_query_(FUNC_QUERY_STATUS);
+    this->last_poll_ms_ = now;
     return;
   }
 
@@ -220,6 +236,7 @@ void VelitHeater::gattc_event_handler(esp_gattc_cb_event_t event,
         this->firmware_tries_ = 0;
       }
       this->poll_phase_ = 2;
+      this->confirm_index_ = CONFIRM_QUERY_COUNT;
       // Queued commands are stale by the time the link is back. A pending
       // shutdown is the exception: it is sent again as soon as we reconnect.
       if (!this->command_queue_.empty()) {
@@ -549,6 +566,10 @@ void VelitHeater::parse_status_(const uint8_t *data, uint8_t len) {
   this->track_start_attempt_();
 
   if (changed) {
+    // The command took effect: no need for the remaining quick queries
+    if (this->confirm_index_ > 0 &&
+        static_cast<int32_t>(this->status_reply_query_ms_ - this->confirm_from_ms_) > 0)
+      this->confirm_index_ = CONFIRM_QUERY_COUNT;
     this->publish_state_();
   }
 }
@@ -821,6 +842,7 @@ void VelitHeater::startup_manual() { this->startup(); }
 void VelitHeater::shutdown() {
   // Not queued: loop() sends it ahead of everything else and keeps resending
   // until the heater reports it has left Normal, across a BLE reconnect too.
+  this->shutdown_after_start_ = this->start_ms_ != 0 && (millis() - this->start_ms_) < START_DOUBLE_TAP_MS;
   this->start_attempt_active_ = false;  // a commanded stop is not a failed light
   bool known_off = this->last_valid_rx_ms_ != 0 &&
                    (this->machine_state_ == STATE_STANDBY || this->machine_state_ == STATE_COOLING_DOWN);

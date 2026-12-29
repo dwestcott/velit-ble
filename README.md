@@ -123,6 +123,9 @@ return `NAN` (HA: unknown) after 60 s without a valid reply, instead of the last
 
 ### Heater safety behavior (v0.5.8)
 
+- **Quick status after a command.** The heater acknowledges a command without saying what changed, so
+  its status is asked for 0.8 s, 2.2 s and 3.6 s after the last command (stopping at the first
+  change) instead of up to 5 s later. Only states the heater reports are published.
 - **Off is resent until confirmed.** `shutdown()` is sent ahead of everything else and repeated
   every 8 s (5 tries) until a status reply shows the heater has left Normal / Overtemp Standby,
   including after a BLE reconnect. An Off that cannot be delivered for 5 min is dropped.

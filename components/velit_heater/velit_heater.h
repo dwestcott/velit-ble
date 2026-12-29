@@ -79,6 +79,12 @@ static const uint16_t MAX_ALTITUDE_M = 9000;
 static const uint32_t STALE_TIMEOUT_MS = 60000;
 // Poll at the fast rate (update_interval) for this long after any command.
 static const uint32_t FAST_POLL_AFTER_COMMAND_MS = 60000;
+// The heater acknowledges a command without saying what it changed, so ask for
+// its status this long after the last one, instead of waiting for the next poll
+// cycle. Stops at the first reply that shows a change. Only states the heater
+// reports are ever published. (Idea: velit-hass PR #80.)
+static const uint32_t CONFIRM_QUERY_MS[] = {800, 2200, 3600};
+static const uint8_t CONFIRM_QUERY_COUNT = 3;
 
 // Sensor unavailable marker
 static const uint16_t SENSOR_UNAVAILABLE = 0xFFFF;
@@ -296,9 +302,17 @@ class VelitHeater : public PollingComponent, public ble_client::BLEClientNode {
   uint8_t shutdown_tries_{0};
   uint32_t shutdown_requested_ms_{0};
   uint32_t shutdown_sent_ms_{0};
+  bool shutdown_after_start_{false};  // Off came right after a start
   bool shutdown_failed_{false};
   uint32_t last_status_query_tx_ms_{0};
   uint32_t status_reply_query_ms_{0};  // tx time of the query the last status answered
+  // Quick status queries after a command (index into CONFIRM_QUERY_MS)
+  uint8_t confirm_index_{CONFIRM_QUERY_COUNT};  // = count: none due
+  uint32_t confirm_from_ms_{0};                 // when the last command went out
+  void start_confirm_(uint32_t now) {
+    this->confirm_index_ = 0;
+    this->confirm_from_ms_ = now;
+  }
   bool stale_status_published_{false};
   bool stale_sensor_published_{false};
 
